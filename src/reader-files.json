@@ -1,0 +1,22 @@
+[
+  "COPYING.txt",
+  "NOTICE.txt",
+  "__init__.py",
+  "experts.py",
+  "exponents.py",
+  "format.py",
+  "nax_packed.py",
+  "oq4e.json",
+  "policy.py",
+  "pr_packed.py",
+  "precision.py",
+  "reader.py",
+  "recurrence.py",
+  "releases.json",
+  "template.py",
+  "tile_down.py",
+  "tile_up.py",
+  "tiles.py",
+  "xylo-8.json",
+  "xylo-bf16.json"
+]

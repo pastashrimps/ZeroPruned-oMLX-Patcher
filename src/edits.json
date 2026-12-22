@@ -1,0 +1,96 @@
+{
+  "omlx/admin/accuracy_benchmark.py": [
+    [
+      "                run.upload_ctx = build_upload_context(request, engine_pool)\n",
+      "                from ..patches.mistral_large5.p64.policy import local_run\n                run.upload_ctx = (None if local_run(engine_pool, request.model_id)\n                                  else build_upload_context(request, engine_pool))\n"
+    ]
+  ],
+  "omlx/admin/benchmark.py": [
+    [
+      "    total_tests = len(request.prompt_lengths) + len(request.batch_sizes)\n    current_test = 0\n    overall_start = time.perf_counter()\n    chat: _ChatBenchmark | None = None\n",
+      "    from ..patches.mistral_large5.p64.policy import local_run\n    zp_local = local_run(engine_pool, request.model_id)\n    total_tests = len(request.prompt_lengths) + len(request.batch_sizes)\n    current_test = 0\n    overall_start = time.perf_counter()\n    chat: _ChatBenchmark | None = None\n"
+    ],
+    [
+      "        try:\n            await _upload_to_omlx_ai(run, engine_pool)\n",
+      "        if zp_local:\n            run.upload_state.update(phase=\"skipped\", skipped_reason=\"zeropruned_local\")\n            await _send_event(run, {\"type\": \"upload_skipped\", \"reason\": \"zeropruned_local\",\n                                    \"features\": run.feature_flags})\n            return\n        try:\n            await _upload_to_omlx_ai(run, engine_pool)\n"
+    ]
+  ],
+  "omlx/engine_pool.py": [
+    [
+      "            effective_type = entry.engine_type\n            if force_lm and effective_type == \"vlm\":\n",
+      "            from .patches.mistral_large5.p64.policy import packed_entry, check_runtime\n            zp_packed = packed_entry(entry)\n            if zp_packed and force_lm:\n                raise ValueError(\"Disable Force mlx-lm for ZeroPruned. The built-in VLM engine handles text and vision.\")\n            effective_type = \"vlm\" if zp_packed else entry.engine_type\n            if force_lm and effective_type == \"vlm\":\n"
+    ],
+    [
+      "            deployment = self._distributed_deployment_for_entry(entry)\n            if getattr(model_settings, \"lora_adapter\", None) and (\n",
+      "            deployment = self._distributed_deployment_for_entry(entry)\n            if zp_packed:\n                check_runtime(model_settings, deployment)\n            if getattr(model_settings, \"lora_adapter\", None) and (\n"
+    ],
+    [
+      "            engine = self._external_engine_for(entry, model_settings, effective_type)\n            transformers = self._uses_transformers(\n                entry, model_settings, effective_type\n            )\n",
+      "            engine = self._external_engine_for(entry, model_settings, effective_type)\n            transformers = self._uses_transformers(\n                entry, model_settings, effective_type\n            )\n            if zp_packed and (transformers or engine is not None):\n                raise ValueError(\"Choose the local MLX engine for ZeroPruned.\")\n"
+    ],
+    [
+      "            except Exception as start_error:\n                if isinstance(engine, SplashEngine):\n",
+      "            except Exception as start_error:\n                if zp_packed:\n                    try:\n                        await engine.stop()\n                    except Exception:\n                        pass\n                    raise\n                if isinstance(engine, SplashEngine):\n"
+    ]
+  ],
+  "omlx/memory_monitor.py": [
+    [
+      "                _GLM5NextPrefillMemoryProfile,\n                _DeepSeekV41PrefillMemoryProfile,\n            ),\n        )\n",
+      "                _GLM5NextPrefillMemoryProfile,\n                _DeepSeekV41PrefillMemoryProfile,\n                _PackedFlashProfile,\n            ),\n        )\n"
+    ],
+    [
+      "\n\ndef make_prefill_memory_profile(\n    config: Any,\n",
+      "\n\n\n@dataclass(frozen=True)\nclass _PackedFlashProfile:\n    \"\"\"Compact Flash only. Keep conservative FP32 sizes also for the MTP caches.\n\n    The dense attention branch ends at 2048. The indexer scans the whole history\n    in slices and top-k gather/softmax consumes at most 128 query rows per group.\n    The scheduler still charges its own safety factor, measured pool growth,\n    fixed GDP state and dynamic guard margins.\n    \"\"\"\n    def estimate_resident_kv_bytes(self, num_tokens, *, chunk_tokens=1):\n        # Twelve target and one MTP attention layers. Each cache contains one\n        # K and one V of width 256 plus a 128-wide index key. Round up KV pages.\n        return ((max(0,int(num_tokens))+255)//256)*256*13*640*4\n\n    def estimate_prefill_transient_bytes(self, query_tokens, kv_len):\n        q,k=int(query_tokens),int(kv_len)\n        if min(q,k)<=0:return 0\n        dense = 3 * 32 * min(q,2048) * min(k,2048) * 4\n        index = 4 * 8 * min(max(1,(1<<23)//k),q) * k * 4\n        gather = min(q,128) * min(k,2048) * (2*512 + 4*32) * 4\n        # Projections, tiled FFN (10 routes x 7168), residual streams,\n        # priming, masks and two growing K/V+index buffers in flight.\n        work = q * (1792 << 10) + 2 * k * 640 * 4 + (256<<20)\n        return work + max(dense,index,gather)\n\n\ndef make_prefill_memory_profile(\n    config: Any,\n"
+    ],
+    [
+      "    \"\"\"\n    model_type = str(_cfg_get(config, \"model_type\", \"\") or \"\")\n    if model_type == \"ernie5_5_moe\":\n        return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))\n",
+      "    \"\"\"\n    model_type = str(_cfg_get(config, \"model_type\", \"\") or \"\")\n    if (isinstance(config, MistralLarge5TextConfig)\n            and getattr(config, \"_flash_p64\", False)\n            and config.index_topk == 2048 and config.num_hidden_layers == 52\n            and sum(s.has_indexer for s in config.layer_specs()) == 12):\n        logger.info(\"Flash sparse memory profile active (12 target caches and MTP, 2048 selected keys)\")\n        return _PackedFlashProfile()\n    if model_type == \"ernie5_5_moe\":\n        return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))\n"
+    ]
+  ],
+  "omlx/patches/mistral_large5/gdp.py": [
+    [
+      "            else:\n                state = conv_input[:, -n_keep:, :]\n                cache[0] = mx.contiguous(state) if seq_len > 8 else state\n        mixed_qkv = nn.silu(self.conv1d(conv_input))\n\n        q, k, v = mx.split(\n",
+      "            else:\n                state = conv_input[:, -n_keep:, :]\n                if getattr(self, \"_flash_p64\", False) and seq_len > 8:\n                    # The suffix is already contiguous for batch one. A contiguous\n                    # view would pin ALL rows of the previous chunk in each of\n                    # forty layers. Gather just the last three, bit for bit.\n                    cache[0] = mx.take(conv_input, mx.arange(seq_len, seq_len+n_keep), axis=1)\n                else:\n                    cache[0] = mx.contiguous(state) if seq_len > 8 else state\n        recurrence = gdp_recurrence\n        if getattr(self, \"_flash_p64\", False):\n            from .p64.precision import convolution\n            from .p64.recurrence import gdp_recurrence as recurrence\n            mixed_qkv = convolution(conv_input, self.conv1d.weight)\n        else:\n            mixed_qkv = nn.silu(self.conv1d(conv_input))\n\n        q, k, v = mx.split(\n"
+    ],
+    [
+      "        state = cache[1] if cache is not None else None\n        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8\n        out, state_out = gdp_recurrence(\n            q,\n            k,\n",
+      "        state = cache[1] if cache is not None else None\n        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8\n        out, state_out = recurrence(\n            q,\n            k,\n"
+    ]
+  ],
+  "omlx/patches/mistral_large5/language.py": [
+    [
+      "                gdn_sink=gdn_sink,\n            )\n\n        return self.wide_residual_readout.read_normed(streams, self.norm)\n",
+      "                gdn_sink=gdn_sink,\n            )\n            if (getattr(self.config, \"_flash_p64\", False) and h.shape[1] > 8\n                    and layer.is_linear_attention and layer_cache is not None):\n                # Schedule the tiny FIR history alongside the layer output. Waiting\n                # for a final cache evaluation keeps all its input chunks alive.\n                mx.async_eval(streams, layer_cache[0], layer_cache[1])\n\n        return self.wide_residual_readout.read_normed(streams, self.norm)\n"
+    ]
+  ],
+  "omlx/patches/mistral_large5/loading.py": [
+    [
+      "    raw_config = json.loads(config_path.read_text(encoding=\"utf-8\"))\n",
+      "    raw_config = json.loads(config_path.read_text(encoding=\"utf-8\"))\n    # ZeroPruned P64 v3. Route before the full-width loader creates a model.\n    if str(raw_config.get(\"compact_format\", \"\")).startswith(\"flash-mxfp4-p64-\"):\n        from .p64.policy import FORMAT\n        if raw_config.get(\"compact_format\") != FORMAT:\n            raise ValueError(\"Unsupported ZeroPruned format. Update the P64 reader.\")\n        if trust_remote_code or lazy:\n            raise ValueError(\"ZeroPruned needs Trust Remote Code and expert offload both off.\")\n        from ...utils.hardware import get_apple_gpu_generation\n        if not mx.metal.is_available() or get_apple_gpu_generation() != 17:\n            raise ValueError(\"This ZeroPruned P64 reader needs a generation 17 Apple GPU with Metal.\")\n        from .p64.reader import read_flash\n        return read_flash(model_path, raw_config, bool(load_mtp or is_mtp_active()),\n                          get_mtp_depth(), is_mtp_depth_fixed(), load_vision=load_vision)\n"
+    ]
+  ],
+  "omlx/patches/mistral_large5/moe.py": [
+    [
+      "\n    def __call__(self, x: mx.array) -> mx.array:\n        return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))\n\n",
+      "\n    def __call__(self, x: mx.array) -> mx.array:\n        if getattr(self, \"_flash_p64\", False):\n            from .p64.precision import clamp\n            return self.w2(clamp(self.w1(x), self.clamp_scale))\n        return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))\n\n"
+    ],
+    [
+      "\n    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:\n        inds, weights = self._route(shortcut_input)\n        routed_in = self.routed_expert_down_proj(shortcut_input)\n",
+      "\n    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:\n        if getattr(self.switch_mlp, \"p64_target\", False):\n            from .p64.precision import target_moe\n            return target_moe(self, ffn_input, shortcut_input)\n        inds, weights = self._route(shortcut_input)\n        routed_in = self.routed_expert_down_proj(shortcut_input)\n"
+    ]
+  ],
+  "omlx/patches/mistral_large5/sparse_mqa.py": [
+    [
+      "        offset = kv_len - q_len\n        step = max_rows_per_call(kv_len)\n        picks: list[mx.array] = []\n        for lo in range(0, q_len, step):\n",
+      "        offset = kv_len - q_len\n        step = max_rows_per_call(kv_len)\n        if getattr(self, \"_flash_p64\", False):\n            # Eight FP32 head planes per indexed position. Bound scratch without\n            # shortening the history, narrowing the index, or changing its scores.\n            step = min(step, max(1, (1 << 23) // (batch * kv_len)))\n        picks: list[mx.array] = []\n        for lo in range(0, q_len, step):\n"
+    ],
+    [
+      "                probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)\n                outs.append(mx.matmul(probs, v_sel).transpose(0, 2, 1, 3))\n                continue\n\n",
+      "                probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)\n                outs.append(mx.matmul(probs, v_sel).transpose(0, 2, 1, 3))\n                if (getattr(self, \"_flash_p64\", False) or getattr(self, \"_flash_bound_gather\", False)):\n                    # Avoid keeping all K/V gathers alive until the end of a large chunk.\n                    group = max(1, 128 // (batch * _SPARSE_MQA_MICRO_CHUNK))\n                    if len(outs) % group == 0:\n                        mx.eval(outs[-group:])\n                continue\n\n"
+    ],
+    [
+      "        batch, q_len, _ = x.shape\n\n        qkv = self.qkv_proj(x)\n        queries, keys, values = mx.split(\n",
+      "        batch, q_len, _ = x.shape\n\n        # Match single-token causal cache lengths for small verification blocks,\n        # including when the DSA index begins selecting keys at position 2049.\n        if (getattr(self, \"_flash_p64\", False) and batch == 1 and 1 < q_len <= 4\n                and cache is not None and (mask is None or isinstance(mask, str))):\n            # The exact-row affine kernel shares a read of each code, scale and bias\n            # across up to four rows. Keep selection, KV updates, attention masks,\n            # key order, and floating point reductions identical to single decode.\n            qkv = self.qkv_proj(x)\n            q, k, v = mx.split(qkv, [self.q_size, self.q_size + self.k_size], axis=-1)\n            kv_core = cache[0] if self.indexer is not None else cache\n            rows = []\n            for j in range(q_len):\n                query = q[:, j:j+1].reshape(1, self.num_heads, 1, self.head_dim)\n                keys, values = kv_core.update_and_fetch(\n                    k[:, j:j+1].reshape(1, self.num_kv_heads, 1, self.head_dim),\n                    v[:, j:j+1].reshape(1, self.num_kv_heads, 1, self.v_head_dim))\n                indices = self.indexer(x[:, j:j+1], mask=None, cache=cache[1]) if self.indexer is not None else None\n                if indices is not None:\n                    row = self._sparse_mqa(query, keys, values, indices, None)\n                else:\n                    row = mx.fast.scaled_dot_product_attention(\n                        query, keys, values, scale=self.scale, mask=None)\n                rows.append(row.reshape(1, 1, self.num_heads * self.v_head_dim))\n            return self.o_proj(mx.concatenate(rows, axis=1)), None\n        qkv = self.qkv_proj(x)\n        queries, keys, values = mx.split(\n"
+    ]
+  ]
+}

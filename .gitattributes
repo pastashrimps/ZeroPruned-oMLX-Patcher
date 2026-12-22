@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.in text eol=lf
+*.json text eol=lf
+*.zip binary

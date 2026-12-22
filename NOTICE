@@ -1,0 +1,20 @@
+Pastashrimps ZeroPruned oMLX Patcher
+Copyright 2026 pastashrimps
+
+This project includes modified portions of oMLX.
+Copyright 2025 oMLX contributors
+https://github.com/jundot/omlx
+Apache License, Version 2.0
+
+The compact projection and decode code derives from Hygaard's work on
+oMLX pull request 6626, merged as 4245620d41fb4bd91d9cbec2f44e8ae30ddc882f.
+https://github.com/jundot/omlx/pull/6626
+
+The reader adapts oMLX's sorted gather routines, compact expert kernels,
+GDP recurrence and Mistral Large 5 template. The edits add P64 scale reads,
+checkpoint validation, loader dispatch, memory accounting and local benchmark
+handling. The P64 reader also builds on the ZeroPruned runtime published by
+pastashrimps under the Apache License, Version 2.0.
+https://huggingface.co/pastashrimps/NemoChonk-Flash-422B-A24B-Uncensored-MLX-ZeroPruned-oQ4e-Vision-MTP/tree/main/runtime
+
+This independent project distributes no oMLX app, model weights or tokenizer.

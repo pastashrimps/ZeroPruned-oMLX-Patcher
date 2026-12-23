@@ -1,6 +1,6 @@
 # Pastashrimps ZeroPruned oMLX Patcher
 
-[Download the macOS patcher](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/releases/download/v1.0.0/ZeroPruned-oMLX-Patcher-v1.0.0.zip) · [Checksums](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/releases/download/v1.0.0/SHA256SUMS) · [Browse the source](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/tree/v1.0.0)
+[Download v1.0.1 for macOS](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/releases/download/v1.0.1/ZeroPruned-oMLX-Patcher-v1.0.1.zip) · [Checksums](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/releases/download/v1.0.1/SHA256SUMS) · [Browse the source](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/tree/v1.0.1)
 
 If oMLX stops at `Received 182 parameters not in model` when you load ZeroPruned oQ4e, leave the weight files alone. Those parameters hold the packed experts and the draft model’s scales.
 
@@ -12,10 +12,11 @@ I tested on an **M5 Ultra with 256 GiB of unified memory**. The reader checks fo
 
 | oMLX | What I checked |
 | --- | --- |
+| [0.8.9 (4515)](https://github.com/jundot/omlx/releases/tag/v0.8.9) | The server started from the patched app. All three configurations selected the reader with vision and MTP on and off. The Metal kernels matched the expected results on synthetic inputs. |
+| 0.8.8 (4426) | The patch applied, the server started and all three configurations selected the reader. |
 | 0.8.7 (4352) | All three models loaded, answered text and image prompts, and completed a throughput run with native MTP. |
-| 0.8.8 (4426) | Patch, signature, startup and loader selection for all three configurations. Full inference on this build is still unverified. |
 
-The 0.8.7 runs peaked around 188–192 GiB. Load one model at a time. Model size on disk and memory use during generation are different measurements.
+The 0.8.8 and 0.8.9 checks stopped before loading model weights. The 0.8.7 runs peaked around 188–192 GiB. Load one model at a time.
 
 ## Run it
 
@@ -44,6 +45,8 @@ Use the original restored files in a real directory. The reader checks release m
 
 Update the original app first, then run the patcher again. Each distinct build gets its own output folder. Running it twice on the same build verifies and reuses the existing copy.
 
+**Upgrading from patcher 1.0.0?** Replace the command in your current patcher folder and keep `Patched/` where it is. Version 1.0.1 uses the same reader. It checks the oMLX version, build number and bundled MLX library versions against the receipt before reusing a copy. If they differ, start from a clean oMLX app and choose a fresh output folder.
+
 If you updated the patched copy itself, the updater may have replaced the reader. Point the patcher at the updated app with `--source`. Run these examples from the extracted folder and substitute the actual app path.
 
 ```sh
@@ -67,8 +70,8 @@ The patcher makes targeted edits in a private copy, removes stale bytecode for t
 
 The patcher runs offline. The resulting app retains oMLX’s networking and profile behavior. Automatic throughput and accuracy submissions are skipped for these ZeroPruned runs.
 
-For an optional reversible exchange of two matching, stopped copies, see the [advanced notes](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/blob/v1.0.0/docs/advanced.md). Normal use needs no exchange.
+For an optional reversible exchange of two matching, stopped copies, see the [advanced notes](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/blob/v1.0.1/docs/advanced.md). Normal use needs no exchange.
 
 ## License
 
-The patcher and reader are under [Apache 2.0](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/blob/v1.0.0/LICENSE). See [NOTICE](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/blob/v1.0.0/NOTICE) for attribution. The app and model weights are distributed separately under their respective licenses.
+The patcher and reader are under [Apache 2.0](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/blob/v1.0.1/LICENSE). See [NOTICE](https://github.com/pastashrimps/ZeroPruned-oMLX-Patcher/blob/v1.0.1/NOTICE) for attribution. The app and model weights are distributed separately under their respective licenses.

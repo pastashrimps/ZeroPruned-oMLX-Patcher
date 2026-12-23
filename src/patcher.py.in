@@ -1,0 +1,422 @@
+#!/usr/bin/python3 -ISBu
+# SPDX-License-Identifier: Apache-2.0
+# ZeroPruned Patcher for oMLX. Offline. Apple Silicon, Apple GPU generation 17.
+# Run with --help for options. The default operation creates a new, signed app copy.
+# This file contains the complete adapter and kernels. No pip, Git or model download.
+import argparse
+import ast
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+
+VERSION = '1.0.1'
+PACKAGE = 'PAYLOAD_SHA256'
+MOD = 'omlx/patches/mistral_large5/'
+P64 = MOD + 'p64/'
+RECEIPT = 'ZeroPruned-Patch.json'
+CODESIGN = '/usr/bin/codesign'
+BASE = Path(__file__).resolve().parent
+DEFAULT = Path('/Applications/oMLX.app')
+
+
+class Stop(Exception):
+    pass
+
+
+def need(ok, reason):
+    if not ok:
+        raise Stop(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def command(*args):
+    # No shell expansion, package installers or user PATH lookups.
+    p = subprocess.run([str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_US.UTF-8'},
+                       timeout=180)
+    if p.returncode:
+        raise Stop(Path(args[0]).name + ' failed. ' + p.stderr.decode(errors='replace').strip()[-800:])
+    return p.stdout
+
+
+def data_file(path, limit=32 << 20):
+    meta = path.lstat()
+    need(stat.S_ISREG(meta.st_mode) and meta.st_size <= limit and path.resolve() == path,
+         'Unexpected file type, path or size for ' + str(path))
+    return path.read_bytes()
+
+
+def path_arg(raw):
+    p = Path(os.path.abspath(os.path.expanduser(str(raw))))
+    need(p == p.resolve() and not p.is_symlink(), 'Use a real local path, without symlinks. ' + str(p))
+    return p
+
+
+def resources(app):
+    return app / 'Contents/Resources'
+
+
+def verify_signature(app):
+    command(CODESIGN, '--verify', '--strict', '--verbose=2', app)
+
+
+def identity(app):
+    c = app / 'Contents'
+    return {str(k): sha(data_file(c / k, 256 << 20)) for k in
+            ('Info.plist', '_CodeSignature/CodeResources', 'MacOS/oMLX')}
+
+
+def source_id(record):
+    return sha(json.dumps(record, sort_keys=True).encode())
+
+
+def same_resources(original, patched, data):
+    """Check that all changes are accounted for, including cached Python code."""
+    def sealed(app):
+        seal = data_file(app/'Contents/_CodeSignature/CodeResources', 64 << 20)
+        return plistlib.loads(seal)['files2']
+    before,after = sealed(original),sealed(patched)
+    original_version = data_file(original/'Contents/Info.plist')
+    need(original_version == data_file(patched/'Contents/Info.plist'), 'Application metadata changed.')
+    ent = [command(CODESIGN, '-d', '--entitlements', '-', app) for app in (original,patched)]
+    need(ent[0] == ent[1], 'Application entitlements changed.')
+    expected_added = {'Resources/'+rel for rel in data['add']} | {'Resources/'+RECEIPT}
+    expected_edited = {'Resources/'+rel for rel in data['edits']}
+    expected_removed = {'Resources/'+str(f.relative_to(resources(original)))
+                        for rel in data['edits'] for f in bytecodes(resources(original)/rel)}
+    need(set(after)-set(before)==expected_added, 'Unexpected new sealed files.')
+    need(set(before)-set(after)==expected_removed, 'Unexpected removal of sealed files.')
+    need({k for k in set(before)&set(after) if before[k]!=after[k]} == expected_edited,
+         'An unrelated sealed resource changed.')
+    for rel,body in plan(resources(original),data).items():
+        need(data_file(resources(patched)/rel)==body, 'Edited source does not match the original. '+rel)
+
+
+def inputs(app):
+    need(app.name.endswith('.app') and app.is_dir(), 'Choose an existing oMLX.app bundle.')
+    need(not any(p.name.endswith('.app') for p in app.parents), 'Choose the outer oMLX application.')
+    c = app / 'Contents'
+    r = resources(app)
+    info = plistlib.loads(data_file(c / 'Info.plist', 1 << 20))
+    need(info.get('CFBundleIdentifier') == 'app.omlx' and info.get('CFBundleExecutable') == 'oMLX',
+         'Expected the main app.omlx bundle with its native oMLX launcher.')
+    version = str(info.get('CFBundleShortVersionString', ''))
+    build = str(info.get('CFBundleVersion', ''))
+    need(all(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,63}', x) for x in (version, build)),
+         'Invalid app version or build number.')
+    code = ast.parse(data_file(r / 'omlx/_version.py'))
+    found = [n.value.value for n in code.body if isinstance(n, ast.Assign)
+             and any(getattr(k, 'id', None) == '__version__' for k in n.targets)
+             and isinstance(n.value, ast.Constant)]
+    need(found == [version], 'Native and Python versions disagree. Use a complete oMLX release.')
+    for folder in (c, c / 'MacOS', c / '_CodeSignature', r, r / 'omlx', r / MOD):
+        need(folder.is_dir() and folder.resolve() == folder, 'Unsupported directory layout. ' + str(folder))
+    verify_signature(app)
+    return version, build, identity(app)
+
+
+def contracts(r):
+    # The app version can change. Gate on the actual MLX ABI, Metal headers and code used.
+    py = r / 'Python'
+    site = py / 'framework-mlx-base/lib/python3.11/site-packages'
+    interp = py / 'cpython-3.11/bin/python3.11'
+    need(interp.is_file() and interp.resolve() == interp and os.access(interp, os.X_OK)
+         and site.is_dir() and site.resolve() == site, 'Unsupported bundled Python layout.')
+    versions = {}
+    for key, rule in [('mlx',r'0\.32\.\d+'), ('mlx_metal',r'0\.32\.\d+'),
+                      ('mlx_lm',r'0\.32\..+'), ('mlx_vlm',r'0\.8\..+')]:
+        dirs = list(site.glob(key + '-*.dist-info'))
+        need(len(dirs) == 1, 'Missing or ambiguous bundled dependency ' + key)
+        v = dirs[0].name[len(key)+1:-10]
+        need(re.fullmatch(rule, v), 'Untested dependency series for ' + key + ' ' + v + '. Update the patcher.')
+        versions[key] = v
+    need(versions['mlx'] == versions['mlx_metal'], 'MLX and MLX Metal differ.')
+    for item in ('steel/gemm/nax.h','fp4.h','fp8.h','bf16.h','utils.h','defines.h','bf16_math.h','complex.h','logging.h'):
+        data_file(site/'mlx/include/mlx/backend/metal/kernels'/item)
+    required = {
+        MOD+'config.py': ('class ModelConfig', 'def layer_specs(', 'class TextConfig'),
+        MOD+'language.py': ('class LanguageModel(', 'def configure_mtp(', 'def attach_mtp(',
+                            'def get_mtp_module(', 'def rollback_speculative_cache(', 'def mtp_forward('),
+        MOD+'model.py': ('class Model(', 'def sanitize('),
+        MOD+'moe.py': ('class MistralLatentMoE(', 'class ClampedReLU2FeedForward('),
+        MOD+'gdp.py': ('class MistralGDPAttention(', 'def gdp_recurrence('),
+        MOD+'sparse_mqa.py': ('class MistralSparseMQAAttention(', 'def _sparse_mqa('),
+        MOD+'loading.py': ('def _quantize_model_for_weights(', 'get_mtp_depth', 'is_mtp_depth_fixed',
+                           'is_mtp_active', 'config = ModelConfig.from_dict(raw_config)', 'strict=True'),
+        MOD+'processing.py': ('def load_processor(', 'trust_remote_code', 'Mistral3Processor'),
+        MOD+'mtp.py': ('class MistralLarge5MTP(',),
+        'omlx/engine/vlm.py': ('mistral_large5_loading.load(', 'load_vision=', 'skip_vision_encoder'),
+        'omlx/utils/hardware.py': ('def get_apple_gpu_generation(',),
+        'omlx/engine_pool.py': ('def get_entry(', 'async def _load_engine(', 'VLMBatchedEngine('),
+        'omlx/memory_monitor.py': ('MistralLarge5TextConfig', 'def estimate_prefill_transient_bytes('),
+        'omlx/model_discovery.py': ('VLM_NATIVE_TEXT_MODEL_TYPES', 'mistral_large5'),
+        'omlx/patches/mlx_lm_mtp/batch_generator.py': ('def _call_backbone(',),
+        'omlx/admin/benchmark.py': ('async def run_benchmark(', '"upload_skipped"'),
+    }
+    for relative, terms in required.items():
+        code = data_file(r / relative).decode('utf-8')
+        for token in terms:
+            need(token in code, relative + ' changed at ' + token + '. Requires an adapter review.')
+    tree = ast.parse(data_file(r / MOD / 'loading.py'))
+    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'load']
+    need(len(funcs)==1, 'Expected a single Mistral loader.')
+    args = funcs[0].args
+    names = {arg.arg for arg in args.args + args.kwonlyargs}
+    need({'path','lazy','trust_remote_code','load_mtp','load_vision'} <= names, 'Loader options changed.')
+    registry = ast.parse(data_file(r/'omlx/model_discovery.py'))
+    native = [n.value for n in registry.body if isinstance(n,ast.Assign)
+              and any(getattr(x,'id',None)=='VLM_NATIVE_TEXT_MODEL_TYPES' for x in n.targets)]
+    need(len(native)==1 and isinstance(native[0],ast.Set)
+         and any(isinstance(x,ast.Constant) and x.value=='mistral_large5' for x in native[0].elts),
+         'Native Mistral routing changed. The P64 adapter needs review.')
+    return versions
+
+
+def plan(r, data, reverse=False):
+    result = {}
+    for rel, changes in data['edits'].items():
+        source = data_file(r / rel).decode('utf-8')
+        for i,(a,b) in enumerate(changes):
+            old,new = (b,a) if reverse else (a,b)
+            need(source.count(old) == 1, '{} no longer matches edit {}. Use a compatible patcher.'.format(rel,i+1))
+            source = source.replace(old,new,1)
+        ast.parse(source, filename=rel)
+        result[rel] = source.encode()
+    return result
+
+
+def verify_files(app, data, version, build, libraries, package_id=None):
+    r = resources(app)
+    rec = json.loads(data_file(r/RECEIPT))
+    # 1.0.0 wrote the same receipt and installed the same reader and edits.
+    need(rec.get('adapter') == PACKAGE and rec.get('version') in (VERSION, '1.0.0'),
+         'Different adapter detected. Start with the unpatched updated oMLX release.')
+    need(rec.get('source_version') == version and rec.get('source_build') == build,
+         'The patch receipt is for a different oMLX version or build. Start with a clean copy.')
+    need(rec.get('libraries') == libraries,
+         'The bundled MLX libraries differ from the patch receipt. Start with a clean copy.')
+    if package_id is not None:
+        need(rec.get('source') == package_id, 'This output belongs to another app build. Choose a new output.')
+    need(set(rec['original_files']) == set(data['edits']), 'Incomplete patch record.')
+    need(set(rec['files']) == set(data['edits']) | set(data['add']), 'Unexpected patch record.')
+    for rel, digest in rec['files'].items():
+        need(sha(data_file(r / rel))==digest, 'Patched file changed. ' + rel)
+    for rel, body in data['add'].items():
+        need(sha(body.encode())==rec['files'][rel], 'Adapter file differs from the package. ' + rel)
+    for rel, original in plan(r, data, reverse=True).items():
+        need(sha(original)==rec['original_files'][rel], 'Cannot reverse the recorded edit to ' + rel)
+    for rel in data['edits']:
+        file = r / rel
+        need(not bytecodes(file), 'Stale compiled code for ' + rel)
+    return rec
+
+
+def bytecodes(file):
+    cache = file.parent/'__pycache__'
+    need(not cache.is_symlink(), 'Unexpected bytecode directory link.')
+    return list(cache.glob(file.stem+'.*.pyc')) + [f for f in (file.with_suffix('.pyc'),file.with_suffix('.pyo')) if f.exists()]
+
+
+def examine(app, data):
+    version,build,ident = inputs(app)
+    r = resources(app)
+    dep = contracts(r)
+    print('oMLX {}  ·  build {}  ·  MLX {}  ·  signed bundle verified'.format(version,build,dep['mlx']))
+    if (r/RECEIPT).exists():
+        receipt = verify_files(app, data, version, build, dep)
+        return dict(version=version, build=build, id=ident, dep=dep, receipt=receipt)
+    need(not (r/P64).exists() and not (r/P64).is_symlink(), 'A different P64 integration already exists.')
+    for rel in data['edits']:
+        f = r / rel
+        need(f.stat().st_nlink==1 and 'ZeroPruned P64 v3' not in f.read_text(), 'Already edited or linked. ' + rel)
+    edits = plan(r, data)
+    for name, body in data['add'].items():
+        if name.endswith('.py'):
+            ast.parse(body,filename=name)
+    return dict(version=version, build=build, id=ident, dep=dep, edits=edits, receipt=None)
+
+
+def native_rename(a,b,flag):
+    lib = ctypes.CDLL(None,use_errno=True)
+    if lib.renamex_np(os.fsencode(a),os.fsencode(b),flag):
+        e=ctypes.get_errno()
+        raise Stop('Atomic local move failed. ' + os.strerror(e))
+
+
+def clone(src,dst):
+    lib=ctypes.CDLL(None,use_errno=True)
+    if lib.clonefile(os.fsencode(src),os.fsencode(dst),0):
+        e=ctypes.get_errno()
+        raise Stop('Could not clone the app. Use the same local APFS volume. ' + os.strerror(e))
+
+
+def stage(source, location, result, data):
+    # Only this new, private stage can be changed. Never modify the input app.
+    clone(source, location)
+    need(identity(location)==result['id'], 'Source changed during staging.')
+    verify_signature(location)
+    r=resources(location)
+    need(plan(r,data)==result['edits'], 'Application changed during staging.')
+    original={}
+    files={}
+    for rel, body in result['edits'].items():
+        f=r/rel
+        original[rel]=sha(data_file(f))
+        need(f.stat().st_nlink == 1 and f.stat().st_ino != (resources(source)/rel).stat().st_ino,
+             'Expected a private copy of ' + rel)
+        for cache in bytecodes(f):
+            need(cache.resolve()==cache and cache.is_file() and cache.stat().st_nlink == 1,
+                 'Unsafe bytecode path for ' + rel)
+            cache.unlink()
+        f.chmod(f.stat().st_mode | stat.S_IWUSR)
+        f.write_bytes(body)
+        files[rel]=sha(body)
+    (r/P64).mkdir()
+    (r/P64).chmod(0o755)
+    for rel, text in data['add'].items():
+        body=text.encode('utf-8')
+        with (r/rel).open('xb') as target:
+            target.write(body)
+        (r/rel).chmod(0o644)
+        files[rel]=sha(body)
+    rec=dict(version=VERSION,adapter=PACKAGE,source=result['id'],source_version=result['version'],
+             source_build=result['build'],libraries=result['dep'],files=files,original_files=original)
+    with (r/RECEIPT).open('x') as target:
+        json.dump(rec,target,indent=2,sort_keys=True)
+        target.write('\n')
+    (r/RECEIPT).chmod(0o644)
+    print('Signing this copy locally and checking all changed files…')
+    command(CODESIGN,'--force','--sign','-','--timestamp=none',
+            '--preserve-metadata=identifier,entitlements,flags,runtime',location)
+    verify_signature(location)
+    verify_files(location, data, result['version'], result['build'], result['dep'], result['id'])
+    same_resources(source,location,data)
+    need(identity(source)==result['id'], 'Source app changed while patching. Run again after updating.')
+
+
+def build(source, output, result, data):
+    need(output.suffix=='.app' and output != source, 'Choose a separate output ending in .app.')
+    need(not any(p.name.lower().endswith('.app') for p in output.parents), 'Do not place an app inside another app.')
+    need(not any(p.name.lower()=='.omlx' for p in output.parents), 'Keep patched copies outside .omlx.')
+    need(not any((p/'model.safetensors.index.json').exists() for p in output.parents),
+         'Keep patched copies out of model directories.')
+    if output.exists():
+        info=examine(output,data)
+        need(info['receipt'] and info['receipt']['source']==result['id'],
+             'The output exists and belongs to another build. Choose a new path.')
+        same_resources(source,output,data)
+        print('Already built and verified. No changes made.\n'+str(output))
+        return
+    output.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    need(output.parent.resolve()==output.parent, 'Output path changed.')
+    print('Building an independent APFS copy. The original app and models stay in place.')
+    with tempfile.TemporaryDirectory(prefix='.zeropruned-',dir=output.parent) as tmp:
+        package=Path(tmp)/'oMLX.app'
+        stage(source, package, result, data)
+        native_rename(package, output, 4)  # RENAME_EXCL. Never overwrite a destination.
+    print('Patched copy ready.\n'+str(output))
+    print('Quit other oMLX instances before opening this copy. It uses the normal oMLX profile.')
+    print('Use MLX VLM, Trust Remote Code off and expert offload off. No models were launched.')
+
+
+def stopped(first,second):
+    procs=command('/bin/ps','-ax','-o','comm=').decode(errors='replace').splitlines()
+    for app in (first,second):
+        need(not any(line.strip().startswith(str(app)+'/') for line in procs),
+             'Quit oMLX and its server before exchanging these copies.')
+    # Detect interpreters even when their process title has been changed.
+    files = [str(app/rel) for app in (first,second) for rel in
+             ('Contents/MacOS/oMLX','Contents/Resources/Python/cpython-3.11/bin/python3.11')]
+    p=subprocess.run(['/usr/sbin/lsof','-nP','-t','--']+files,capture_output=True,timeout=25)
+    need(p.returncode==1 and not p.stdout and not p.stderr, 'Could not verify both oMLX copies are stopped.')
+
+
+def exchange(source,other,result,data):
+    need(source!=other and source.name==other.name=='oMLX.app', 'Choose two different oMLX.app bundles.')
+    res2=examine(other,data)
+    a,b=(res2,result) if result['receipt'] else (result,res2)
+    need(a['receipt'] is None and b['receipt'] and b['receipt']['source']==a['id'],
+         'Only an exact original and its patched copy can be exchanged.')
+    need(source.stat().st_dev==other.stat().st_dev,'Use the same APFS volume.')
+    same_resources(other,source,data) if result['receipt'] else same_resources(source,other,data)
+    need(identity(source)==result['id'] and identity(other)==res2['id'],'Application changed. Start again.')
+    stopped(source,other)
+    native_rename(source,other,2)  # RENAME_SWAP retains both complete apps.
+    try:
+        need(identity(source)==res2['id'] and identity(other)==result['id'],'Identity mismatch after exchange.')
+        verify_signature(source)
+        verify_signature(other)
+    except BaseException:
+        native_rename(source,other,2)
+        raise
+    print('Exchanged the stopped apps. Both verified and retained.')
+    print('Original: '+str(source if result['receipt'] else other))
+    print('Patched:  '+str(other if result['receipt'] else source))
+    print('Repeat the same explicit exchange to undo it.')
+
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description='Build or verify a signed oMLX copy for three ZeroPruned P64 models. No downloads.')
+    parser.add_argument('--version',action='version',version='ZeroPruned Patcher '+VERSION)
+    parser.add_argument('--source',type=path_arg,default=DEFAULT,metavar='APP',help='local oMLX.app (default /Applications/oMLX.app)')
+    group=parser.add_mutually_exclusive_group()
+    group.add_argument('--check',action='store_true',help='check the source and all edit locations without writing')
+    group.add_argument('--verify',action='store_true',help='verify a patched --source, including its signature and receipt')
+    group.add_argument('--output',type=path_arg,metavar='APP',help='new .app destination (default next to this patcher in Patched)')
+    group.add_argument('--exchange-with',type=path_arg,metavar='APP',help='explicitly swap a stopped original with its verified patched copy, retaining both. Repeat for rollback')
+    args=parser.parse_args()
+    need(sys.platform=='darwin' and platform.machine()=='arm64', 'Run natively on the target Apple Silicon Mac.')
+    need(os.geteuid()!=0, 'Run as your normal user, without sudo.')
+    raw=zlib.decompress(base64.b64decode(BLOB))
+    need(sha(raw)==PACKAGE, 'Damaged embedded adapter. Use a fresh patcher.')
+    data=json.loads(raw)
+    source=path_arg(args.source)
+    print('ZeroPruned Patcher '+VERSION+'  ·  offline\n'+str(source))
+    result=examine(source,data)
+    if args.exchange_with:
+        exchange(source,args.exchange_with,result,data)
+        return
+    if result['receipt']:
+        print('ZeroPruned is already applied. Signature, patch receipt and files verified. No changes made.')
+        return
+    need(not args.verify,'This oMLX has no ZeroPruned patch receipt.')
+    count = sum(map(len, data['edits'].values()))
+    print(f"All required interfaces found. {count} edits across {len(data['edits'])} files and {len(data['add'])} reader files.")
+    if not args.check:
+        folder='{}-{}-{}'.format(result['version'],result['build'],source_id(result['id'])[:10])
+        output=args.output or path_arg(BASE/'Patched'/folder/'oMLX.app')
+        build(source,output,result,data)
+    else:
+        print('Source check passed. No changes made.')
+
+
+# Compressed JSON containing code, Metal sources, format schemas, exact edit pairs and Apache licence.
+BLOB = b"""
+PAYLOAD_BASE64
+"""
+
+if __name__=='__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print('\nStopped.',file=sys.stderr)
+        sys.exit(130)
+    except (Stop, OSError, ValueError, TypeError, KeyError, SyntaxError, zlib.error,
+            subprocess.SubprocessError, plistlib.InvalidFileException) as error:
+        print('Stopped. '+str(error),file=sys.stderr)
+        sys.exit(2)

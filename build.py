@@ -98,7 +98,7 @@ def render(source=SRC):
 def write_zip(path, files):
     with zipfile.ZipFile(path, "x") as archive:
         for name, body in files.items():
-            item = zipfile.ZipInfo(f"{FOLDER}/{name}", (2026, 12, 22, 0, 0, 0))
+            item = zipfile.ZipInfo(f"{FOLDER}/{name}", (2026, 12, 23, 0, 0, 0))
             item.create_system = 3
             mode = 0o755 if name == COMMAND else 0o644
             item.external_attr = (stat.S_IFREG | mode) << 16

@@ -32,7 +32,7 @@ class ReleaseTests(TemporaryCase):
         executable, _ = build.build(self.root)
         patcher = runpy.run_path(str(executable))
         raw = zlib.decompress(base64.b64decode(patcher["BLOB"]))
-        self.assertEqual(patcher["VERSION"], "1.0.0")
+        self.assertEqual(patcher["VERSION"], "1.0.1")
         self.assertEqual(patcher["PACKAGE"], ADAPTER)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), ADAPTER)
         self.assertEqual(raw, build.payload(build.SRC))
@@ -125,7 +125,7 @@ class GuardTests(TemporaryCase):
                 self.driver.plan(self.root, edits)
             self.assertEqual(file.read_text(), bad)
 
-    def test_receipt_rejects_tampering_and_stale_bytecode(self):
+    def make_receipt(self):
         root = self.driver.resources(self.root)
         root.mkdir(parents=True)
         data = {
@@ -137,27 +137,67 @@ class GuardTests(TemporaryCase):
         receipt = {
             "adapter": self.driver.PACKAGE,
             "version": self.driver.VERSION,
-            "source": "original",
+            "source": {"Info.plist": "original"},
+            "source_version": "0.8.9",
+            "source_build": "4515",
+            "libraries": {"mlx": "0.32.5"},
             "files": {
                 name: self.driver.sha((root / name).read_bytes())
                 for name in ("loader.py", "reader.py")
             },
             "original_files": {"loader.py": self.driver.sha(b"x = 0")},
         }
-        (root / self.driver.RECEIPT).write_text(json.dumps(receipt))
-        self.assertEqual(self.driver.verify_files(self.root, data, "original"), receipt)
+        path = root / self.driver.RECEIPT
+        path.write_text(json.dumps(receipt))
+        return data, receipt, path
+
+    def verify(self, data, source=None):
+        return self.driver.verify_files(
+            self.root, data, "0.8.9", "4515", {"mlx": "0.32.5"}, source
+        )
+
+    def test_reuse_previous_release_only_with_identical_reader(self):
+        data, receipt, path = self.make_receipt()
+        receipt["version"] = "1.0.0"
+        path.write_text(json.dumps(receipt))
+        before = path.read_bytes()
+        self.assertEqual(self.verify(data), receipt)
+        self.assertEqual(path.read_bytes(), before)
+        for change in ({"version": "2.0.0"}, {"adapter": "different"}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**receipt, **change}))
+                with self.assertRaisesRegex(self.driver.Stop, "Different adapter"):
+                    self.verify(data)
+
+    def test_reject_mismatched_app_or_library_versions(self):
+        data, receipt, path = self.make_receipt()
+        for field, value in (
+            ("source_version", "0.8.8"),
+            ("source_build", "4426"),
+            ("libraries", {"mlx": "0.32.4"}),
+            ("libraries", None),
+        ):
+            with self.subTest(field=field, value=value):
+                path.write_text(json.dumps({**receipt, field: value}))
+                with self.assertRaisesRegex(self.driver.Stop, "receipt"):
+                    self.verify(data)
+
+    def test_receipt_rejects_tampering_and_stale_bytecode(self):
+        data, receipt, path = self.make_receipt()
+        root = path.parent
+        self.assertEqual(self.verify(data, receipt["source"]), receipt)
         with self.assertRaisesRegex(self.driver.Stop, "another app build"):
-            self.driver.verify_files(self.root, data, "other")
+            self.verify(data, {"Info.plist": "other"})
         cache = root / "__pycache__"
         cache.mkdir()
         stale = cache / "loader.cpython-311.pyc"
         stale.write_bytes(b"stale")
         with self.assertRaisesRegex(self.driver.Stop, "Stale compiled code"):
-            self.driver.verify_files(self.root, data)
+            self.verify(data)
         stale.unlink()
         (root / "reader.py").write_text("y = 3")
         with self.assertRaisesRegex(self.driver.Stop, "Patched file changed"):
-            self.driver.verify_files(self.root, data)
+            self.verify(data)
 
     def test_dispatch_depends_on_format(self):
         entry = SimpleNamespace(

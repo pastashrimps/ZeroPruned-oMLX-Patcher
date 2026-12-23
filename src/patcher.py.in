@@ -20,7 +20,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 PACKAGE = 'PAYLOAD_SHA256'
 MOD = 'omlx/patches/mistral_large5/'
 P64 = MOD + 'p64/'
@@ -199,12 +199,17 @@ def plan(r, data, reverse=False):
     return result
 
 
-def verify_files(app, data, package_id=None):
+def verify_files(app, data, version, build, libraries, package_id=None):
     r = resources(app)
     rec = json.loads(data_file(r/RECEIPT))
-    need(rec.get('adapter') == PACKAGE and rec.get('version') == VERSION,
+    # 1.0.0 wrote the same receipt and installed the same reader and edits.
+    need(rec.get('adapter') == PACKAGE and rec.get('version') in (VERSION, '1.0.0'),
          'Different adapter detected. Start with the unpatched updated oMLX release.')
-    if package_id:
+    need(rec.get('source_version') == version and rec.get('source_build') == build,
+         'The patch receipt is for a different oMLX version or build. Start with a clean copy.')
+    need(rec.get('libraries') == libraries,
+         'The bundled MLX libraries differ from the patch receipt. Start with a clean copy.')
+    if package_id is not None:
         need(rec.get('source') == package_id, 'This output belongs to another app build. Choose a new output.')
     need(set(rec['original_files']) == set(data['edits']), 'Incomplete patch record.')
     need(set(rec['files']) == set(data['edits']) | set(data['add']), 'Unexpected patch record.')
@@ -232,7 +237,8 @@ def examine(app, data):
     dep = contracts(r)
     print('oMLX {}  ·  build {}  ·  MLX {}  ·  signed bundle verified'.format(version,build,dep['mlx']))
     if (r/RECEIPT).exists():
-        return dict(version=version, build=build, id=ident, dep=dep, receipt=verify_files(app,data))
+        receipt = verify_files(app, data, version, build, dep)
+        return dict(version=version, build=build, id=ident, dep=dep, receipt=receipt)
     need(not (r/P64).exists() and not (r/P64).is_symlink(), 'A different P64 integration already exists.')
     for rel in data['edits']:
         f = r / rel
@@ -297,7 +303,7 @@ def stage(source, location, result, data):
     command(CODESIGN,'--force','--sign','-','--timestamp=none',
             '--preserve-metadata=identifier,entitlements,flags,runtime',location)
     verify_signature(location)
-    verify_files(location,data,result['id'])
+    verify_files(location, data, result['version'], result['build'], result['dep'], result['id'])
     same_resources(source,location,data)
     need(identity(source)==result['id'], 'Source app changed while patching. Run again after updating.')
 
@@ -389,7 +395,8 @@ def main():
         print('ZeroPruned is already applied. Signature, patch receipt and files verified. No changes made.')
         return
     need(not args.verify,'This oMLX has no ZeroPruned patch receipt.')
-    print('All required interfaces found. '+str(len(data['edits']))+' targeted edits and '+str(len(data['add']))+' private files.')
+    count = sum(map(len, data['edits'].values()))
+    print(f"All required interfaces found. {count} edits across {len(data['edits'])} files and {len(data['add'])} reader files.")
     if not args.check:
         folder='{}-{}-{}'.format(result['version'],result['build'],source_id(result['id'])[:10])
         output=args.output or path_arg(BASE/'Patched'/folder/'oMLX.app')
